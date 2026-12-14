@@ -42,7 +42,11 @@ pub struct Cli {
     /// path names the output object. Repeatable, for a build that draws
     /// compilands from several trees: prefixes are tried in order and the first
     /// that matches wins. Functions from files under no prefix are skipped.
-    #[arg(long, value_hint = clap::ValueHint::FilePath, required = true)]
+    #[arg(
+        long,
+        value_hint = clap::ValueHint::FilePath,
+        required_unless_present_any = ["write_data_index", "write_missing_data_index"]
+    )]
     pub engine_path: Vec<String>,
 
     /// Pad each empty object's `.rdata` with 4 bytes. objdiff treats two
