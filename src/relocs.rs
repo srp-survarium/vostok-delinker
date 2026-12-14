@@ -315,7 +315,14 @@ pub(crate) fn classify_exact_pdb_target<'s>(
             }
         };
         return Ok(Some((
-            referenced_if_defined(data_manifest, owner_rva, kind),
+            aliased_owner(
+                data_manifest,
+                manifest_coverage,
+                owner_rva,
+                kind,
+                reloc_rva,
+                target_rva,
+            )?,
             addend,
         )));
     }
@@ -406,6 +413,30 @@ fn refuse_fence(
         );
     }
     Ok(())
+}
+
+/// The kind a reviewed alias gives its owner. Under `--strict` the owner must be
+/// a data manifest definition: a private copy of it is the PDB recovery strict
+/// mode refuses.
+fn aliased_owner<'s>(
+    data_manifest: &DataManifest,
+    manifest_coverage: ManifestCoverage,
+    owner_rva: usize,
+    kind: RelocKind<'s>,
+    reloc_rva: usize,
+    target_rva: usize,
+) -> anyhow::Result<RelocKind<'s>> {
+    let kind = referenced_if_defined(data_manifest, owner_rva, kind);
+    if manifest_coverage == ManifestCoverage::RequireComplete
+        && let RelocKind::ConjuredConstant { symbol, .. } | RelocKind::ConjuredStatic { symbol, .. } =
+            kind
+    {
+        anyhow::bail!(
+            "--strict: relocation at RVA {reloc_rva:#x} targets data RVA {target_rva:#x} \
+             through a reviewed alias to {symbol}, which the data manifest does not define"
+        );
+    }
+    Ok(kind)
 }
 
 /// A conjured target spelled with the name of a data manifest definition refers
@@ -927,14 +958,17 @@ fn resolve_absolute_site<'s>(
                 coff_data_reloc.copy_from_slice(&addend.to_le_bytes());
                 relocs_rva.insert(
                     reloc_rva,
-                    referenced_if_defined(
+                    aliased_owner(
                         data_manifest,
+                        manifest_coverage,
                         (target_rva as u32).wrapping_sub(addend) as usize,
                         RelocKind::ConjuredConstant {
                             symbol: owner,
                             target_rva,
                         },
-                    ),
+                        reloc_rva,
+                        target_rva,
+                    )?,
                 );
                 return Ok(());
             }
@@ -1022,8 +1056,9 @@ fn resolve_absolute_site<'s>(
                 coff_data_reloc.copy_from_slice(&addend.to_le_bytes());
                 relocs_rva.insert(
                     reloc_rva,
-                    referenced_if_defined(
+                    aliased_owner(
                         data_manifest,
+                        manifest_coverage,
                         (target_rva as u32).wrapping_sub(addend) as usize,
                         RelocKind::ConjuredStatic {
                             symbol: owner,
@@ -1033,7 +1068,9 @@ fn resolve_absolute_site<'s>(
                             storage: WritableExtent::of(env)
                                 .storage((target_rva as u32).wrapping_sub(addend) as usize),
                         },
-                    ),
+                        reloc_rva,
+                        target_rva,
+                    )?,
                 );
                 return Ok(());
             }
@@ -1457,6 +1494,51 @@ mod tests {
         assert!(error.contains("--strict"));
         assert!(error.contains("0x1010"));
         assert!(error.contains("0x4000"));
+    }
+
+    #[test]
+    fn strict_refuses_an_alias_owner_the_manifest_does_not_define() {
+        let mut symbols = pdb_symbols::PdbSymbols::default();
+        symbols
+            .add_function_at_rva(0x1000, RawString::from(&b"owner"[..]), Some(0x20))
+            .unwrap();
+        for (rva, name) in [(0x4000, &b"_a"[..]), (0x4008, &b"_b"[..])] {
+            symbols
+                .statics
+                .insert(rva, PdbDataSymbol::new(RawString::from(name), Some(8)));
+        }
+        let aliases = RelocAliasManifest::parse(
+            b"function_rva\ttarget_rva\tsite_rva\towner\taddend\toccurrences\n\
+              0x1000\t0x4008\t*\t_a\t8\t1\n",
+            std::path::Path::new("aliases.tsv"),
+        )
+        .unwrap();
+        let classify = |coverage| {
+            classify_exact_pdb_target(
+                &symbols,
+                &DataManifest::default(),
+                &aliases,
+                &mut RelocAliasObservations::default(),
+                coverage,
+                WritableExtent::all_initialized(),
+                0x1000,
+                0x1010,
+                0x4008,
+            )
+        };
+
+        let (kind, addend) = classify(ManifestCoverage::AllowPartial { fences: &[] })
+            .unwrap()
+            .unwrap();
+        assert!(matches!(kind, RelocKind::ConjuredStatic { .. }));
+        assert_eq!(addend, 8);
+        let error = classify(ManifestCoverage::RequireComplete)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("--strict") && error.contains("_a"),
+            "{error}"
+        );
     }
 
     #[test]
