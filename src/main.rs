@@ -67,8 +67,8 @@ pub struct Cli {
     )]
     pub from_plan_path: Option<std::path::PathBuf>,
 
-    /// Source-tree prefix to strip from PDB file paths; the rest of a matching
-    /// path names the output object. Repeatable, for a build that draws
+    /// Source-tree prefix to strip from PDB file paths, compared without regard
+    /// to ASCII case; the rest of a matching path names the output object. Repeatable, for a build that draws
     /// compilands from several trees: prefixes are tried in order and the first
     /// that matches wins. Functions from files under no prefix are skipped.
     #[arg(
@@ -269,7 +269,7 @@ fn main() -> anyhow::Result<()> {
     let engine_paths: Vec<Vec<u8>> = engine_path
         .iter()
         .map(|path| {
-            let mut path = path.to_lowercase().replace('/', "\\");
+            let mut path = path.replace('/', "\\");
             if !path.ends_with('\\') {
                 path.push('\\');
             }

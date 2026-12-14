@@ -591,6 +591,15 @@ fn pad_created_rdata(object: &mut ObjectPlan, section_id: SectionId, pad_rdata: 
 //
 // @NOTE: This function will leak memory in some cases.
 // This simplifies string passing, and shouldn't matter for this script.
+/// What names the object of a source file: the rest of its path after the first
+/// engine path that prefixes it, compared without regard to ASCII case.
+fn strip_engine_path<'p>(path: &'p [u8], engine_paths: &[Vec<u8>]) -> Option<&'p [u8]> {
+    engine_paths.iter().find_map(|prefix| {
+        let (head, rest) = path.split_at_checked(prefix.len())?;
+        head.eq_ignore_ascii_case(prefix).then_some(rest)
+    })
+}
+
 fn get_function_location(
     program: &pdb2::LineProgram<'static>,
     string_table: &'static pdb2::StringTable<'static>,
@@ -610,17 +619,10 @@ fn get_function_location(
     }
 
     let location: &'static [u8] = match filename {
-        // The first prefix that matches wins; the rest names the object.
-        Some(filename) => {
-            let bytes = filename.as_bytes();
-            match engine_paths
-                .iter()
-                .find_map(|prefix| bytes.strip_prefix(prefix.as_slice()))
-            {
-                Some(filename) => filename,
-                None => return Ok(None),
-            }
-        }
+        Some(filename) => match strip_engine_path(filename.as_bytes(), engine_paths) {
+            Some(filename) => filename,
+            None => return Ok(None),
+        },
         None => match fun_name.as_bytes() {
             name if !contains(name, b"::") && !name.contains(&b' ') => b"_msvc_internal\\c_lang",
             name => {
@@ -2095,6 +2097,17 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn engine_paths_match_without_regard_to_ascii_case() {
+        let engine_paths = [b"c:\\other\\".to_vec(), b"c:\\proj\\".to_vec()];
+        assert_eq!(
+            strip_engine_path(b"C:\\Proj\\Src\\caf\xe9.cpp", &engine_paths),
+            Some(&b"Src\\caf\xe9.cpp"[..])
+        );
+        assert_eq!(strip_engine_path(b"c:\\pro", &engine_paths), None);
+        assert_eq!(strip_engine_path(b"d:\\proj\\a.cpp", &engine_paths), None);
     }
 
     #[test]
