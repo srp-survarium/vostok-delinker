@@ -1,7 +1,11 @@
 #![feature(os_string_truncate)]
 
+mod common_symbol_manifest;
+mod data_index;
 mod data_manifest;
 mod data_section_manifest;
+mod manifest_tsv;
+mod missing_data_index;
 mod object_files;
 mod pdb_symbols;
 mod reloc_alias_manifest;
@@ -27,11 +31,23 @@ pub struct Cli {
     #[arg(long, value_hint = clap::ValueHint::FilePath)]
     pub exe_path: std::path::PathBuf,
 
-    #[arg(long, value_hint = clap::ValueHint::FilePath)]
-    pub output_path: std::path::PathBuf,
+    #[arg(
+        long,
+        value_hint = clap::ValueHint::FilePath,
+        required_unless_present_any = ["write_data_index", "write_missing_data_index"]
+    )]
+    pub output_path: Option<std::path::PathBuf>,
 
-    #[arg(long, value_hint = clap::ValueHint::FilePath)]
-    pub engine_path: String,
+    /// Source-tree prefix to strip from PDB file paths; the rest of a matching
+    /// path names the output object. Repeatable, for a build that draws
+    /// compilands from several trees: prefixes are tried in order and the first
+    /// that matches wins. Functions from files under no prefix are skipped.
+    #[arg(
+        long,
+        value_hint = clap::ValueHint::FilePath,
+        required_unless_present_any = ["write_data_index", "write_missing_data_index"]
+    )]
+    pub engine_path: Vec<String>,
 
     /// Pad each empty object's `.rdata` with 4 bytes. objdiff treats two
     /// allocations as matching when their name OR their offset into the reloc
@@ -56,9 +72,17 @@ pub struct Cli {
     #[arg(long, value_hint = clap::ValueHint::FilePath)]
     pub data_manifest: Option<std::path::PathBuf>,
 
-    /// Project-supplied candidate COFF section table and COMDAT topology.
+    /// Project-supplied candidate COFF section table and COMDAT topology. Its
+    /// header selects the section-definition checksums: a `checksum` column
+    /// replays reviewed values, a `provenance` column zeroes every checksum of
+    /// every object.
     #[arg(long, value_hint = clap::ValueHint::FilePath)]
     pub data_section_manifest: Option<std::path::PathBuf>,
+
+    /// Project-supplied TSV of COMMON symbols (`object`, `name`, `size`) that an
+    /// object declares instead of defining storage.
+    #[arg(long, value_hint = clap::ValueHint::FilePath)]
+    pub common_symbol_manifest: Option<std::path::PathBuf>,
 
     /// Reviewed function/target/site selections whose data or function
     /// relocations use a specific existing PDB owner symbol and addend.
@@ -69,6 +93,18 @@ pub struct Cli {
     /// `.data` or `.rdata` to resolve to a definition in `--data-manifest`.
     #[arg(long, requires = "data_manifest")]
     pub strict: bool,
+
+    /// Accepted for compatibility; it changes nothing. Data relocations the
+    /// data manifest does not cover are recovered from the nearest PDB symbol
+    /// whenever `--strict` is absent.
+    #[arg(long, conflicts_with = "strict")]
+    pub recover_data_relocs_from_pdb: bool,
+
+    /// Refuse to recover a data relocation through a PDB symbol whose name
+    /// starts with this prefix: a fence that a PDB synthesizer placed where it
+    /// knows an identity exists but cannot yet spell it. Repeatable.
+    #[arg(long, value_name = "PREFIX", conflicts_with = "strict")]
+    pub fence_prefix: Vec<String>,
 
     /// Reviewed list of absolute relocation sites (`site_rva`, `kind`), for an
     /// image whose `.reloc` directory is missing. Combines with
@@ -88,6 +124,25 @@ pub struct Cli {
     /// symbol start (to catch interior pointers). 0 = exact symbol starts only.
     #[arg(long, default_value_t = 32)]
     pub rediscovery_interior_bound: usize,
+
+    /// Instead of delinking, write every PDB data symbol with its location and
+    /// type-derived size as TSV.
+    #[arg(
+        long,
+        value_hint = clap::ValueHint::FilePath,
+        conflicts_with_all = ["output_path", "write_missing_data_index"]
+    )]
+    pub write_data_index: Option<std::path::PathBuf>,
+
+    /// Instead of delinking, write as TSV every base-relocation target in
+    /// `.text`, `.rdata` or `.data` that no PDB symbol names or contains, with
+    /// the compiland contributions of its site and target.
+    #[arg(
+        long,
+        value_hint = clap::ValueHint::FilePath,
+        conflicts_with = "output_path"
+    )]
+    pub write_missing_data_index: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone, Debug, Default, Copy)]
@@ -139,11 +194,16 @@ fn main() -> anyhow::Result<()> {
         read_symbol_map,
         data_manifest,
         data_section_manifest,
+        common_symbol_manifest,
         reloc_alias_manifest,
         strict,
+        recover_data_relocs_from_pdb: _,
+        fence_prefix,
         reloc_manifest,
         rediscover_relocations_from_pdb,
         rediscovery_interior_bound,
+        write_data_index,
+        write_missing_data_index,
     } = Cli::parse();
 
     let exe: &[u8] = std::fs::read(exe_path)?.leak();
@@ -152,28 +212,52 @@ fn main() -> anyhow::Result<()> {
 
     let pdb = std::fs::read(pdb_path)?.leak();
     let pdb = std::io::Cursor::new(pdb);
-    let pdb = pdb2::PDB::open(pdb)?;
+    let mut pdb = pdb2::PDB::open(pdb)?;
 
-    let mut engine_path = engine_path.to_lowercase().replace('/', "\\");
-    if !engine_path.ends_with('\\') {
-        engine_path.push('\\');
+    if let Some(path) = write_data_index {
+        let env = Env::build(exe, &mut pdb)?;
+        return data_index::write(&env, &mut pdb, &path);
     }
+    if let Some(path) = write_missing_data_index {
+        let env = Env::build(exe, &mut pdb)?;
+        let pdb_symbols = PdbSymbols::parse(&env, &mut pdb)?;
+        return missing_data_index::write(&env, exe, &mut pdb, &pdb_symbols, &path);
+    }
+    let output_path = output_path.expect("clap requires --output-path without an index export");
+
+    let engine_paths: Vec<Vec<u8>> = engine_path
+        .iter()
+        .map(|path| {
+            let mut path = path.to_lowercase().replace('/', "\\");
+            if !path.ends_with('\\') {
+                path.push('\\');
+            }
+            path.into_bytes()
+        })
+        .collect();
     let manifest_coverage = if strict {
         relocs::ManifestCoverage::RequireComplete
     } else {
-        relocs::ManifestCoverage::AllowPartial
+        relocs::ManifestCoverage::AllowPartial {
+            fences: fence_prefix
+                .into_iter()
+                .map(String::into_bytes)
+                .collect::<Vec<_>>()
+                .leak(),
+        }
     };
 
     process_executable(
         exe,
         pdb,
-        engine_path.as_bytes(),
+        &engine_paths,
         pad_empty_rdata,
         output_path.as_path(),
         write_symbol_map.as_deref(),
         read_symbol_map.as_deref(),
         data_manifest.as_deref(),
         data_section_manifest.as_deref(),
+        common_symbol_manifest.as_deref(),
         reloc_alias_manifest.as_deref(),
         manifest_coverage,
         reloc_manifest.as_deref(),
@@ -187,13 +271,14 @@ fn main() -> anyhow::Result<()> {
 fn process_executable<S: pdb2::Source<'static> + 'static>(
     exe: &'static object::read::pe::PeFile32<'static>,
     mut pdb: pdb2::PDB<'static, S>,
-    engine_path: &[u8],
+    engine_paths: &[Vec<u8>],
     pad_empty_rdata: bool,
     output_path: &std::path::Path,
     write_symbol_map: Option<&std::path::Path>,
     read_symbol_map: Option<&std::path::Path>,
     data_manifest_path: Option<&std::path::Path>,
     data_section_manifest_path: Option<&std::path::Path>,
+    common_symbol_manifest_path: Option<&std::path::Path>,
     reloc_alias_manifest_path: Option<&std::path::Path>,
     manifest_coverage: relocs::ManifestCoverage,
     reloc_manifest_path: Option<&std::path::Path>,
@@ -207,6 +292,8 @@ fn process_executable<S: pdb2::Source<'static> + 'static>(
     let reloc_manifest = reloc_manifest::RelocManifest::load(reloc_manifest_path)?;
     let data_section_manifest =
         data_section_manifest::DataSectionManifest::load(data_section_manifest_path)?;
+    let common_symbol_manifest =
+        common_symbol_manifest::CommonSymbolManifest::load(common_symbol_manifest_path)?;
     let reloc_alias_manifest =
         reloc_alias_manifest::RelocAliasManifest::load(reloc_alias_manifest_path)?;
     reloc_alias_manifest.validate_site_membership(&pdb_symbols)?;
@@ -265,11 +352,12 @@ fn process_executable<S: pdb2::Source<'static> + 'static>(
         &pdb_symbols,
         &coff_data,
         relocs_rva,
-        engine_path,
+        engine_paths,
         pad_empty_rdata,
         &matcher,
         &data_manifest,
         &data_section_manifest,
+        &common_symbol_manifest,
         &reloc_alias_manifest,
         &mut observed_aliases,
         manifest_coverage,

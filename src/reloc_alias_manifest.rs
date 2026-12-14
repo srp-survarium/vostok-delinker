@@ -1,17 +1,28 @@
-use nom::bytes::complete::{tag, take_till};
-use nom::character::complete::{line_ending, not_line_ending};
-use nom::combinator::{all_consuming, opt};
-use nom::multi::separated_list0;
-use nom::sequence::terminated;
 use nom::{IResult, Parser};
 use pdb2::RawString;
 
+use crate::manifest_tsv::{self, column, field};
 use crate::pdb_symbols::{FunctionRelocationField, PdbSymbols};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 const HEADER: &[u8] = b"function_rva\ttarget_rva\tsite_rva\towner\taddend\toccurrences";
+
+/// The same rows, each stating the evidence for its spelling.
+const PROVENANCE_HEADER: &[u8] =
+    b"function_rva\ttarget_rva\tsite_rva\towner\taddend\toccurrences\tprovenance";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Schema {
+    Plain,
+    Provenance,
+}
+
+const SCHEMAS: &[(&[u8], Schema)] = &[
+    (HEADER, Schema::Plain),
+    (PROVENANCE_HEADER, Schema::Provenance),
+];
 
 #[derive(Clone, Copy, Debug)]
 struct ManifestRow<'a> {
@@ -21,39 +32,39 @@ struct ManifestRow<'a> {
     owner: &'a [u8],
     addend: &'a [u8],
     occurrences: &'a [u8],
-}
-
-fn manifest_lines(input: &[u8]) -> IResult<&[u8], Vec<&[u8]>> {
-    terminated(
-        separated_list0(line_ending, not_line_ending),
-        opt(line_ending),
-    )
-    .parse(input)
-}
-
-fn field(input: &[u8]) -> IResult<&[u8], &[u8]> {
-    take_till(|byte| byte == b'\t').parse(input)
+    provenance: Option<&'a [u8]>,
 }
 
 fn manifest_row(input: &[u8]) -> IResult<&[u8], ManifestRow<'_>> {
-    let (input, fields) = (
-        terminated(field, tag(&b"\t"[..])),
-        terminated(field, tag(&b"\t"[..])),
-        terminated(field, tag(&b"\t"[..])),
-        terminated(field, tag(&b"\t"[..])),
-        terminated(field, tag(&b"\t"[..])),
-        field,
-    )
-        .parse(input)?;
+    let (input, (function_rva, target_rva, site_rva, owner, addend, occurrences)) =
+        (column, column, column, column, column, field).parse(input)?;
     Ok((
         input,
         ManifestRow {
-            function_rva: fields.0,
-            target_rva: fields.1,
-            site_rva: fields.2,
-            owner: fields.3,
-            addend: fields.4,
-            occurrences: fields.5,
+            function_rva,
+            target_rva,
+            site_rva,
+            owner,
+            addend,
+            occurrences,
+            provenance: None,
+        },
+    ))
+}
+
+fn provenance_row(input: &[u8]) -> IResult<&[u8], ManifestRow<'_>> {
+    let (input, (function_rva, target_rva, site_rva, owner, addend, occurrences, provenance)) =
+        (column, column, column, column, column, column, field).parse(input)?;
+    Ok((
+        input,
+        ManifestRow {
+            function_rva,
+            target_rva,
+            site_rva,
+            owner,
+            addend,
+            occurrences,
+            provenance: Some(provenance),
         },
     ))
 }
@@ -87,7 +98,9 @@ impl RelocAlias {
 
 #[derive(Default)]
 pub struct RelocAliasObservations {
-    counts: BTreeMap<RelocAliasKey, usize>,
+    /// The distinct relocation sites each row selected: a body that several
+    /// objects own is decoded once per owner, but its sites count once.
+    sites: BTreeMap<RelocAliasKey, BTreeSet<usize>>,
 }
 
 #[derive(Default)]
@@ -103,73 +116,33 @@ impl RelocAliasManifest {
         Self::parse(&std::fs::read(path)?, path)
     }
 
-    fn parse(bytes: &[u8], path: &Path) -> anyhow::Result<Self> {
-        let (_, lines) = all_consuming(manifest_lines)
-            .parse(bytes)
-            .map_err(|_| anyhow::anyhow!("{}: invalid line ending", path.display()))?;
+    pub(crate) fn parse(bytes: &[u8], path: &Path) -> anyhow::Result<Self> {
+        let (schema, rows) = manifest_tsv::read(bytes, path, "relocation alias manifest", SCHEMAS)?;
         let mut aliases = BTreeMap::new();
-        let mut saw_header = false;
-
-        for (line_index, line) in lines.into_iter().enumerate() {
-            let line_number = line_index + 1;
-            if line.is_empty() || line.starts_with(b"#") {
-                continue;
-            }
-            if !saw_header {
-                if line != HEADER {
-                    anyhow::bail!(
-                        "{}:{}: invalid relocation alias manifest header",
-                        path.display(),
-                        line_number
-                    );
-                }
-                saw_header = true;
-                continue;
-            }
-            if line == HEADER {
-                anyhow::bail!(
-                    "{}:{}: duplicate relocation alias manifest header",
-                    path.display(),
-                    line_number
-                );
-            }
-            let (_, row) = all_consuming(manifest_row).parse(line).map_err(|_| {
-                anyhow::anyhow!(
-                    "{}:{}: expected exactly six tab-separated columns",
-                    path.display(),
-                    line_number
-                )
-            })?;
-            if row.owner.is_empty() || row.owner.iter().any(|byte| byte.is_ascii_control()) {
-                anyhow::bail!(
-                    "{}:{}: relocation owner must be non-empty printable bytes",
-                    path.display(),
-                    line_number
-                );
-            }
-            let function_rva = parse_number(row.function_rva)?;
-            let target_rva = parse_number(row.target_rva)?;
-            let site_rva = match row.site_rva {
-                b"*" => None,
-                value => Some(parse_number(value)?),
+        for row in rows {
+            let fields = match schema {
+                Schema::Plain => row.columns(manifest_row, "six")?,
+                Schema::Provenance => row.columns(provenance_row, "seven")?,
             };
-            let addend = u32::try_from(parse_number(row.addend)?)?;
-            let occurrences = parse_number(row.occurrences)?;
+            row.non_empty_text("relocation owner", fields.owner)?;
+            if let Some(provenance) = fields.provenance {
+                row.non_empty_text("provenance", provenance)?;
+            }
+            let function_rva = row.number("function_rva", fields.function_rva)?;
+            let target_rva = row.number("target_rva", fields.target_rva)?;
+            let site_rva = match fields.site_rva {
+                b"*" => None,
+                value => Some(row.number("site_rva", value)?),
+            };
+            let addend = row.u32("addend", fields.addend)?;
+            let occurrences = row.number("occurrences", fields.occurrences)?;
             if occurrences == 0 {
-                anyhow::bail!(
-                    "{}:{}: occurrence count must be non-zero",
-                    path.display(),
-                    line_number
-                );
+                anyhow::bail!("{row}: occurrence count must be non-zero");
             }
             if site_rva.is_some() && occurrences != 1 {
-                anyhow::bail!(
-                    "{}:{}: exact relocation site must have exactly one occurrence",
-                    path.display(),
-                    line_number
-                );
+                anyhow::bail!("{row}: exact relocation site must have exactly one occurrence");
             }
-            let owner: &'static [u8] = row.owner.to_vec().leak();
+            let owner: &'static [u8] = fields.owner.to_vec().leak();
             let alias = RelocAlias {
                 function_rva,
                 target_rva,
@@ -183,17 +156,9 @@ impl RelocAliasManifest {
                     .map(|rva| format!("{rva:#x}"))
                     .unwrap_or_else(|| "*".to_string());
                 anyhow::bail!(
-                    "{}:{}: duplicate relocation function/target/site RVAs {function_rva:#x}/{target_rva:#x}/{site}",
-                    path.display(),
-                    line_number
+                    "{row}: duplicate relocation function/target/site RVAs {function_rva:#x}/{target_rva:#x}/{site}"
                 );
             }
-        }
-        if !saw_header {
-            anyhow::bail!(
-                "{}: missing relocation alias manifest header",
-                path.display()
-            );
         }
         Ok(Self { aliases })
     }
@@ -228,7 +193,7 @@ impl RelocAliasManifest {
         observed: &mut RelocAliasObservations,
     ) -> Option<RelocAlias> {
         let (key, alias) = self.select(function_rva, target_rva, site_rva)?;
-        *observed.counts.entry(key).or_default() += 1;
+        observed.sites.entry(key).or_default().insert(site_rva);
         Some(alias)
     }
 
@@ -288,7 +253,7 @@ impl RelocAliasManifest {
 
     pub fn validate_occurrences(&self, observed: &RelocAliasObservations) -> anyhow::Result<()> {
         for (key, alias) in &self.aliases {
-            let count = observed.counts.get(key).copied().unwrap_or(0);
+            let count = observed.sites.get(key).map_or(0, BTreeSet::len);
             if count != alias.occurrences {
                 let site = key
                     .site_rva
@@ -304,17 +269,6 @@ impl RelocAliasManifest {
         }
         Ok(())
     }
-}
-
-fn parse_number(value: &[u8]) -> anyhow::Result<usize> {
-    let value = std::str::from_utf8(value)?;
-    Ok(match value
-        .strip_prefix("0x")
-        .or_else(|| value.strip_prefix("0X"))
-    {
-        Some(hex) => usize::from_str_radix(hex, 16),
-        None => value.parse(),
-    }?)
 }
 
 #[cfg(test)]
@@ -354,6 +308,44 @@ mod tests {
         assert!(RelocAliasManifest::parse(duplicate.as_bytes(), Path::new("aliases.tsv")).is_err());
         let extra = format!("{HEADER_TEXT}0x2000\t0x1000\t*\ta\t0\t1\textra\n");
         assert!(RelocAliasManifest::parse(extra.as_bytes(), Path::new("aliases.tsv")).is_err());
+    }
+
+    #[test]
+    fn provenance_header_adds_a_required_evidence_column() {
+        let header = "function_rva\ttarget_rva\tsite_rva\towner\taddend\toccurrences\tprovenance\n";
+        let manifest = RelocAliasManifest::parse(
+            format!("# reviewed\n{header}0x2000\t0x1000\t0x2010\ta$S\t0x4\t1\tarray end\n")
+                .as_bytes(),
+            Path::new("aliases.tsv"),
+        )
+        .unwrap();
+        let mut observed = RelocAliasObservations::default();
+        let alias = manifest
+            .resolve(0x2000, 0x1000, 0x2010, &mut observed)
+            .unwrap();
+        assert_eq!((alias.owner.as_bytes(), alias.addend), (&b"a$S"[..], 4));
+
+        for row in [
+            "0x2000\t0x1000\t0x2010\ta\t0\t1\t\n",
+            "0x2000\t0x1000\t0x2010\ta\t0\t1\tbad\x01\n",
+        ] {
+            let error = RelocAliasManifest::parse(
+                format!("{header}{row}").as_bytes(),
+                Path::new("aliases.tsv"),
+            )
+            .err()
+            .unwrap()
+            .to_string();
+            assert!(error.contains("provenance"), "{error}");
+        }
+        let error = RelocAliasManifest::parse(
+            format!("{header}0x2000\t0x1000\t0x2010\ta\t0\t1\n").as_bytes(),
+            Path::new("aliases.tsv"),
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(error.contains("seven"), "{error}");
     }
 
     #[test]
@@ -485,6 +477,12 @@ mod tests {
         manifest.resolve(0x2000, 0x1000, 0x2008, &mut observed);
         manifest.resolve(0x2000, 0x1000, 0x2010, &mut observed);
         assert!(manifest.validate_occurrences(&observed).is_err());
+
+        // A site seen again, by another owner decoding the same body, counts once.
+        manifest.resolve(0x2000, 0x1000, 0x2008, &mut observed);
+        assert!(manifest.validate_occurrences(&observed).is_err());
+        manifest.resolve(0x2000, 0x1000, 0x200c, &mut observed);
+        manifest.validate_occurrences(&observed).unwrap();
     }
 
     #[test]

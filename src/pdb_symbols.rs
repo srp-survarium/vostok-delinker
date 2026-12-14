@@ -11,6 +11,8 @@ pub struct PdbSymbols {
     function_extents: BTreeMap<usize, usize>,
     incremental_trampolines: BTreeMap<usize, PdbIncrementalTrampoline>,
     pub imports: BTreeMap<usize, RawString<'static>>,
+    /// Data records the PDB places in `.text`, by RVA.
+    pub text_data: BTreeMap<usize, RawString<'static>>,
     pub strings: BTreeMap<usize, (RawString<'static>, Vec<u8>)>,
 
     pub constants: BTreeMap<usize, PdbDataSymbol>,
@@ -163,13 +165,19 @@ impl PdbSymbols {
                     assert_eq!(old_symbol, None, "Static symbols cannot repeat");
                 }
 
+                pdb2::SymbolData::Data(pdb2::DataSymbol { .. })
+                    if offset.section == env.text.id =>
+                {
+                    self.text_data.entry(symbol_rva).or_insert(name);
+                }
+
                 // Unmangled data symbols to cover missing spots.
                 pdb2::SymbolData::Data(pdb2::DataSymbol { type_index, .. })
                     if offset.section == env.rdata.id =>
                 {
                     constant_data_symbols.push((
                         symbol_rva,
-                        PdbDataSymbol::new(name, type_sizes.size_of(type_index)),
+                        PdbDataSymbol::new(name, type_sizes.extent_of(type_index)),
                     ));
                 }
                 pdb2::SymbolData::Data(pdb2::DataSymbol { type_index, .. })
@@ -177,7 +185,7 @@ impl PdbSymbols {
                 {
                     static_data_symbols.push((
                         symbol_rva,
-                        PdbDataSymbol::new(name, type_sizes.size_of(type_index)),
+                        PdbDataSymbol::new(name, type_sizes.extent_of(type_index)),
                     ));
                 }
                 _ => {}
@@ -252,6 +260,13 @@ impl PdbSymbols {
                             self.imports.entry(symbol_rva).or_insert(name);
                             continue;
                         }
+                        if offset.section == env.text.id {
+                            // Module records win over global ones, as for
+                            // statics: they are closer to the original symbol.
+                            self.text_data
+                                .insert(env.text.rva + offset.offset.to_usize(), name);
+                            continue;
+                        }
                         let symbol_rva = match () {
                             () if offset.section == env.rdata.id => {
                                 env.rdata.rva + offset.offset.to_usize()
@@ -262,24 +277,19 @@ impl PdbSymbols {
                             _ => continue,
                         };
 
-                        match () {
-                            () if offset.section == env.rdata.id => {
-                                let _old_symbol = self.constants.insert(
-                                    symbol_rva,
-                                    PdbDataSymbol::new(name, type_sizes.size_of(type_index)),
-                                );
-                            }
-                            () if offset.section == env.data.id => {
-                                // Prefer symbol names from modules.
-                                // As those are closer to the original symbols.
-                                // For comparison see: `survarium::damage_zone_cook::damage_zone_cook`.
-                                let _old_symbol = self.statics.insert(
-                                    symbol_rva,
-                                    PdbDataSymbol::new(name, type_sizes.size_of(type_index)),
-                                );
-                            }
+                        // Prefer symbol names from modules, as those are closer
+                        // to the original symbols, but keep a size only the
+                        // global record knows.
+                        let symbols = match () {
+                            () if offset.section == env.rdata.id => &mut self.constants,
+                            () if offset.section == env.data.id => &mut self.statics,
                             _ => continue,
                         };
+                        let mut symbol = PdbDataSymbol::new(name, type_sizes.extent_of(type_index));
+                        if let Some(global) = symbols.remove(&symbol_rva) {
+                            symbol.fill_size_from(global);
+                        }
+                        symbols.insert(symbol_rva, symbol);
                     }
 
                     Ok(pdb2::SymbolData::Public(pdb2::PublicSymbol { .. })) => {
@@ -400,9 +410,11 @@ impl PdbSymbols {
                     "PDB incremental trampoline at RVA {thunk_rva:#x} targets another trampoline"
                 );
             }
-            if !self.function_extents.contains_key(&trampoline.target_rva) {
+            // A library function compiled without debug information has only a
+            // public symbol; it is still a valid relocation target.
+            if !self.functions.contains_key(&trampoline.target_rva) {
                 anyhow::bail!(
-                    "PDB incremental trampoline at RVA {thunk_rva:#x} has no exact target procedure"
+                    "PDB incremental trampoline at RVA {thunk_rva:#x} has no exact target function"
                 );
             }
             let offset = thunk_rva
@@ -442,6 +454,36 @@ impl PdbSymbols {
 
     pub fn is_incremental_trampoline(&self, rva: usize) -> bool {
         self.incremental_trampolines.contains_key(&rva)
+    }
+
+    /// The linker-created incremental trampolines, by RVA.
+    pub fn incremental_trampoline_rvas(&self) -> impl Iterator<Item = usize> + '_ {
+        self.incremental_trampolines.keys().copied()
+    }
+
+    /// The `.text` data record starting at `rva`, unless it belongs to a
+    /// function: one starts there, or the extent of the function before it
+    /// covers it. A record inside a function (a switch table, a case label) is
+    /// part of that function's code. A function without a known extent is
+    /// taken to reach the next function.
+    pub fn data_outside_functions(&self, rva: usize) -> Option<RawString<'static>> {
+        let symbol = *self.text_data.get(&rva)?;
+        let inside = self.functions.contains_key(&rva)
+            || self
+                .functions
+                .range(..rva)
+                .next_back()
+                .is_some_and(|(start, _)| {
+                    self.function_extents
+                        .get(start)
+                        .is_none_or(|size| rva - start < *size)
+                });
+        (!inside).then_some(symbol)
+    }
+
+    /// The Procedure/Thunk length recorded for the function starting at `rva`.
+    pub fn function_extent(&self, rva: usize) -> Option<usize> {
+        self.function_extents.get(&rva).copied()
     }
 
     pub fn relocation_field_in_function(
@@ -490,45 +532,74 @@ impl PdbSymbols {
     }
 }
 
-struct TypeSizeResolver {
+/// Byte sizes of PDB types. A forward reference to a class or union takes the
+/// size of the complete definition of the same name.
+pub(crate) struct TypeSizeResolver {
     finder: Option<pdb2::TypeFinder<'static>>,
+    complete_sizes: HashMap<&'static [u8], usize>,
     cache: HashMap<TypeIndex, Option<usize>>,
 }
 
 impl TypeSizeResolver {
-    fn parse<S>(pdb: &mut pdb2::PDB<'static, S>) -> Self
+    /// Index the TPI stream. A stream that is missing or fails to parse part
+    /// way leaves the types before the failure resolvable.
+    pub(crate) fn parse<S>(pdb: &mut pdb2::PDB<'static, S>) -> Self
     where
         S: pdb2::Source<'static> + 'static,
     {
-        let Ok(type_information) = pdb.type_information() else {
-            return Self {
-                finder: None,
-                cache: HashMap::new(),
-            };
+        let mut this = Self {
+            finder: None,
+            complete_sizes: HashMap::new(),
+            cache: HashMap::new(),
         };
-        let type_information = leak(type_information);
+        let type_information = match pdb.type_information() {
+            Ok(type_information) => leak(type_information),
+            Err(error) => {
+                eprintln!("[warning] no PDB type sizes: {error}");
+                return this;
+            }
+        };
         let mut finder = type_information.finder();
         let mut iter = type_information.iter();
         loop {
             match iter.next() {
-                Ok(Some(_)) => finder.update(&iter),
-                Ok(None) => break,
-                Err(_) => {
-                    return Self {
-                        finder: None,
-                        cache: HashMap::new(),
+                Ok(Some(typ)) => {
+                    finder.update(&iter);
+                    let (name, unique_name, size) = match typ.parse() {
+                        Ok(TypeData::Class(typ)) if !typ.properties.forward_reference() => {
+                            (typ.name, typ.unique_name, typ.size)
+                        }
+                        Ok(TypeData::Union(typ)) if !typ.properties.forward_reference() => {
+                            (typ.name, typ.unique_name, typ.size)
+                        }
+                        _ => continue,
                     };
+                    let Some(size) = usize::try_from(size).ok().filter(|&size| size != 0) else {
+                        continue;
+                    };
+                    for name in std::iter::once(name).chain(unique_name) {
+                        this.complete_sizes.insert(name.as_bytes(), size);
+                    }
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    eprintln!("[warning] PDB type sizes end at a malformed record: {error}");
+                    break;
                 }
             }
         }
-
-        Self {
-            finder: Some(finder),
-            cache: HashMap::new(),
-        }
+        this.finder = Some(finder);
+        this
     }
 
-    fn size_of(&mut self, index: TypeIndex) -> Option<usize> {
+    /// The size of a data symbol's type, unless zero: an array the PDB records
+    /// without a bound says nothing about the symbol's extent.
+    fn extent_of(&mut self, index: TypeIndex) -> Option<usize> {
+        self.size_of(index).filter(|&size| size != 0)
+    }
+
+    /// The size the PDB records for a type; an array without a bound is zero.
+    pub(crate) fn size_of(&mut self, index: TypeIndex) -> Option<usize> {
         if let Some(size) = self.cache.get(&index) {
             return *size;
         }
@@ -537,23 +608,32 @@ impl TypeSizeResolver {
             return None;
         };
 
+        // A cycle through modifiers or aliases resolves to no size.
         self.cache.insert(index, None);
+        let complete_size = |size: u64, name: RawString<'_>, unique_name: Option<RawString<'_>>| {
+            usize::try_from(size)
+                .ok()
+                .filter(|&size| size != 0)
+                .or_else(|| {
+                    unique_name
+                        .and_then(|name| self.complete_sizes.get(name.as_bytes()))
+                        .or_else(|| self.complete_sizes.get(name.as_bytes()))
+                        .copied()
+                })
+        };
         let size = match finder.find(index).and_then(|typ| typ.parse()) {
             Ok(TypeData::Primitive(typ)) => primitive_size(typ.kind, typ.indirection),
             Ok(TypeData::Pointer(typ)) => {
                 let size = typ.attributes.size();
                 (size != 0).then_some(usize::from(size))
             }
+            Ok(TypeData::Array(typ)) => typ.dimensions.last().map(|size| size.to_usize()),
+            Ok(TypeData::Class(typ)) => complete_size(typ.size, typ.name, typ.unique_name),
+            Ok(TypeData::Union(typ)) => complete_size(typ.size, typ.name, typ.unique_name),
             Ok(TypeData::Modifier(typ)) => self.size_of(typ.underlying_type),
-            Ok(TypeData::Array(typ)) => typ
-                .dimensions
-                .last()
-                .copied()
-                .map(|size| size.to_usize())
-                .filter(|&size| size != 0),
-            Ok(TypeData::Class(typ)) => usize::try_from(typ.size).ok().filter(|&size| size != 0),
-            Ok(TypeData::Union(typ)) => usize::try_from(typ.size).ok().filter(|&size| size != 0),
             Ok(TypeData::Enumeration(typ)) => self.size_of(typ.underlying_type),
+            Ok(TypeData::Alias(typ)) => self.size_of(typ.underlying_type),
+            Ok(TypeData::Bitfield(typ)) => self.size_of(typ.underlying_type),
             _ => None,
         };
         self.cache.insert(index, size);
@@ -561,7 +641,7 @@ impl TypeSizeResolver {
     }
 }
 
-fn primitive_size(
+pub(crate) fn primitive_size(
     kind: pdb2::PrimitiveKind,
     indirection: Option<pdb2::Indirection>,
 ) -> Option<usize> {
@@ -673,22 +753,31 @@ mod tests {
     }
 
     #[test]
-    fn rejects_incremental_trampoline_to_public_symbol_without_procedure() {
-        let mut symbols = PdbSymbols::default();
-        symbols
-            .add_function_at_rva(0x1100, RawString::from(&b"public-only"[..]), None)
-            .unwrap();
-        symbols
-            .add_incremental_trampoline_at_rva(0x1005, 0x1100, 5)
-            .unwrap();
+    fn incremental_trampoline_needs_a_function_symbol_at_its_target() {
         let mut text = vec![0; 0x101];
         text[5..10].copy_from_slice(&[0xe9, 0xf6, 0x00, 0x00, 0x00]);
 
-        let error = symbols
+        let mut public_only = PdbSymbols::default();
+        public_only
+            .add_function_at_rva(0x1100, RawString::from(&b"public-only"[..]), None)
+            .unwrap();
+        public_only
+            .add_incremental_trampoline_at_rva(0x1005, 0x1100, 5)
+            .unwrap();
+        public_only
+            .validate_incremental_trampolines_in_text(0x1000, &text)
+            .unwrap();
+        assert_eq!(public_only.resolve_incremental_trampoline(0x1005), 0x1100);
+
+        let mut unnamed = PdbSymbols::default();
+        unnamed
+            .add_incremental_trampoline_at_rva(0x1005, 0x1100, 5)
+            .unwrap();
+        let error = unnamed
             .validate_incremental_trampolines_in_text(0x1000, &text)
             .unwrap_err()
             .to_string();
-        assert!(error.contains("has no exact target procedure"));
+        assert!(error.contains("has no exact target function"));
     }
 
     #[test]
