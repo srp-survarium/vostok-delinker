@@ -407,18 +407,29 @@ pub fn read_plans(directory: &Path) -> anyhow::Result<Vec<(Vec<u8>, ObjectPlan)>
                 continue;
             }
             let relative = path.strip_prefix(directory)?.with_extension("");
-            let object = relative
-                .to_str()
-                .ok_or_else(|| anyhow::anyhow!("{}: path is not UTF-8", path.display()))?
-                .replace('/', "\\");
+            let object = object_name(&relative)
+                .ok_or_else(|| anyhow::anyhow!("{}: path names no object", path.display()))?;
             let text = std::fs::read_to_string(&path)?;
             let plan = ObjectPlan::parse(&text)
                 .map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))?;
-            plans.push((object.into_bytes(), plan));
+            plans.push((object, plan));
         }
     }
     plans.sort_by(|(left, _), (right, _)| left.cmp(right));
     Ok(plans)
+}
+
+/// The object a path relative to the plan directory names: the inverse of
+/// `object_path`, which spells each byte of the name as one character.
+fn object_name(relative: &Path) -> Option<Vec<u8>> {
+    relative
+        .to_str()?
+        .chars()
+        .map(|character| match character {
+            '/' => Some(b'\\'),
+            character => u8::try_from(character).ok(),
+        })
+        .collect()
 }
 
 fn object_path(directory: &Path, object: &[u8], extension: &str) -> PathBuf {
@@ -1006,6 +1017,14 @@ mod tests {
         // A REL32 addend of zero is stored as +4 in the field.
         assert_eq!(plan.section_data_mut(text)[1..5], 4u32.to_le_bytes());
         assert_eq!(plan.write().unwrap(), object.write().unwrap());
+    }
+
+    #[test]
+    fn object_names_round_trip_through_plan_paths() {
+        let object = b"engine\\caf\xe9.cpp".as_slice();
+        let path = object_path(Path::new("plans"), object, "plan");
+        let relative = path.strip_prefix("plans").unwrap().with_extension("");
+        assert_eq!(object_name(&relative).unwrap(), object);
     }
 
     #[test]
