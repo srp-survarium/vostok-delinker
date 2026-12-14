@@ -94,9 +94,10 @@ An incremental linker may redirect calls, jumps, and stored function addresses
 through linker-created trampolines. CodeView represents these with
 `S_TRAMPOLINE` records containing the exact trampoline and target offsets.
 Vostok validates every incremental trampoline record against the corresponding
-five-byte `JMP rel32` in the PE, requires an exact PDB procedure at its target,
-and then reconstructs both relative and absolute references against that target
-procedure. The linker-generated entry is not emitted as an object function.
+five-byte `JMP rel32` in the PE, requires a PDB function at its target (a
+procedure, or only a public symbol for library code built without debug
+information), and then reconstructs both relative and absolute references
+against that target. The linker-generated entry is not emitted as an object function.
 
 Named `S_THUNK32` records remain ordinary object code. A synthetic PDB should
 therefore describe incremental-link entries with `S_TRAMPOLINE`, rather than as
