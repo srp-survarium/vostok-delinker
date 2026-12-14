@@ -145,7 +145,9 @@ impl<'a> Row<'a> {
     /// separators.
     pub fn object(&self, value: &[u8]) -> anyhow::Result<&'static [u8]> {
         self.text("object", value)?;
-        let object = String::from_utf8_lossy(value).replace('/', "\\");
+        let object = std::str::from_utf8(value)
+            .map_err(|_| anyhow::anyhow!("{self}: object path is not UTF-8"))?
+            .replace('/', "\\");
         if object.contains(':')
             || object
                 .split('\\')
@@ -218,7 +220,14 @@ mod tests {
         assert_eq!(error, "m.tsv:2: invalid rva 0xg");
         assert!(row.u32("checksum", b"0x100000000").is_err());
         assert_eq!(row.object(b"src/a.c").unwrap(), b"src\\a.c");
-        for object in [&b""[..], b"C:\\a.c", b"a\\..\\b.c", b"\\a.c", b"a\tb"] {
+        for object in [
+            &b""[..],
+            b"C:\\a.c",
+            b"a\\..\\b.c",
+            b"\\a.c",
+            b"a\tb",
+            b"caf\xe9.c",
+        ] {
             assert!(row.object(object).is_err(), "{object:?}");
         }
         assert!(row.non_empty_text("name", b"").is_err());
