@@ -86,7 +86,8 @@ can produce plans for the same backend.
 ## Output objects
 
 Each function goes to the object named by its PDB source file, less the first
-`--engine-path` prefix that matches it. The option is repeatable for a build
+`--engine-path` prefix that matches it, compared without regard to ASCII case;
+the rest keeps the PDB's spelling. The option is repeatable for a build
 that draws compilands from several source trees; give each tree the prefix that
 leaves the same relative path for the target image and for a rebuilt one, so
 their objects pair. Functions from files under no prefix are not emitted.
