@@ -5,6 +5,39 @@ executable and a matching PDB. The executable supplies the linked bytes and PE
 base relocations retained in its data directory, when present. The PDB supplies
 the symbol and module topology used to split those bytes into objects.
 
+## Building
+
+The dev flake pins the nightly Rust the crate builds with:
+
+```sh
+nix develop --command cargo test
+nix develop --command cargo build --release
+```
+
+### With blaze
+
+[blaze](https://github.com/indexable-inc/blaze) builds Rust without cargo or
+rustc. Install it as its README says (`curl -fsSL https://ix.dev/blaze | sh`, a
+user-local install under `~/.blaze`), then in this directory:
+
+```sh
+blaze check
+blaze test
+```
+
+blaze publishes builds for macOS (Apple silicon) and ARM64 Linux only, and this
+crate has not been tried with it there. On x86-64 Linux it built nothing when
+tried on 2026-12-14; use cargo there, as above:
+
+- Releases from v0.20261127 on, the stable channel's 0.20261203.1 included,
+  publish no x86-64 Linux build, so the installer fails on such a machine.
+- The last x86-64 build, v0.20261122.0, generates AArch64 code only, and its
+  `blaze check` refuses the target: `std's build-script cfg is not known for
+  x86_64-unknown-linux-gnu`.
+- v0.20261105.4 placed every output of 16 KiB or more as a reflink and never
+  copied. It works only on btrfs or XFS: on ext4 it stops with `cannot share
+  blocks ... Operation not supported`.
+
 ## Synthetic PDB
 
 Vostok expects a PDB that describes the executable being delinked. An original
